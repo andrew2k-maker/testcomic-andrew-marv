@@ -1,0 +1,825 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Testcomic — Andrew & Marv</title>
+  <style>
+    :root {
+      --bg: #080b10;
+      --panel: #131822;
+      --border: rgba(255, 255, 255, 0.13);
+      --accent: #ffd43b;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: radial-gradient(circle at top, #151d2b 0%, var(--bg) 75%);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 14px;
+      gap: 12px;
+      user-select: none;
+    }
+    .comic-app {
+      width: 100%;
+      max-width: 1060px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1.5px solid var(--border);
+      box-shadow: 0 26px 75px rgba(0, 0, 0, 0.9);
+      background: #0b0f17;
+    }
+    canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .controls {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .btns { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    button {
+      background: var(--accent);
+      color: #101318;
+      border: none;
+      padding: 8px 15px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+    button:hover { filter: brightness(1.08); }
+    button.sec {
+      background: #232c3d;
+      color: var(--text);
+      font-weight: 600;
+    }
+    input[type="range"] {
+      flex: 1;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .tc {
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+      color: var(--muted);
+      min-width: 110px;
+      text-align: right;
+    }
+  </style>
+</head>
+<body>
+  <div class="comic-app">
+    <div class="stage">
+      <canvas id="comicCanvas" width="1280" height="720"></canvas>
+    </div>
+
+    <div class="controls">
+      <div class="row">
+        <input type="range" id="scrubber" min="0" max="20" step="0.04" value="0" />
+        <div class="tc" id="tcLabel">0.0 / 20.0 s</div>
+      </div>
+      <div class="row">
+        <div class="btns">
+          <button id="playBtn">▶ Comic abspielen</button>
+          <button id="resetBtn" class="sec">↺ Neustart</button>
+          <button id="soundBtn" class="sec">♪ Sound: AN</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("comicCanvas");
+    const ctx = canvas.getContext("2d");
+    const W = canvas.width;
+    const H = canvas.height;
+    const DURATION = 20.0;
+
+    const scrubber = document.getElementById("scrubber");
+    const tcLabel = document.getElementById("tcLabel");
+    const playBtn = document.getElementById("playBtn");
+    const resetBtn = document.getElementById("resetBtn");
+    const soundBtn = document.getElementById("soundBtn");
+
+    function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+    function lerp(a, b, t) { return a + (b - a) * t; }
+    function smooth(a, b, x) {
+      const t = clamp((x - a) / (b - a), 0, 1);
+      return t * t * (3 - 2 * t);
+    }
+
+    const grainCanvas = document.createElement("canvas");
+    grainCanvas.width = 140;
+    grainCanvas.height = 140;
+    const gctx = grainCanvas.getContext("2d");
+    for (let i = 0; i < 900; i++) {
+      gctx.fillStyle = Math.random() > 0.5 ? "rgba(255,255,255,0.03)" : "rgba(0,0,0,0.045)";
+      gctx.fillRect(Math.random() * 140, Math.random() * 140, 2, 2);
+    }
+    const grainPattern = ctx.createPattern(grainCanvas, "repeat");
+
+    const dust = Array.from({ length: 40 }, () => ({
+      x: Math.random() * W,
+      y: Math.random() * H,
+      r: 1.2 + Math.random() * 2.2,
+      vx: 5 + Math.random() * 9,
+      vy: -3 - Math.random() * 6,
+      p: Math.random() * Math.PI * 2
+    }));
+
+    let actx = null;
+    let master = null;
+    let soundOn = true;
+    let lastTapTime = 0;
+    let punchPlayed = false;
+    let annoyedPlayed = false;
+
+    function initAudio() {
+      try {
+        if (actx) return;
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        actx = new AC();
+        master = actx.createGain();
+        master.gain.value = soundOn ? 0.18 : 0;
+        master.connect(actx.destination);
+      } catch (e) {}
+    }
+
+    function playKeyTap() {
+      try {
+        if (!actx || !soundOn || actx.state !== "running") return;
+        const now = actx.currentTime;
+        const osc = actx.createOscillator();
+        const gain = actx.createGain();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(520 + Math.random() * 140, now);
+        osc.frequency.exponentialRampToValueAtTime(140, now + 0.035);
+        gain.gain.setValueAtTime(0.08, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
+        osc.connect(gain);
+        gain.connect(master);
+        osc.start(now);
+        osc.stop(now + 0.045);
+      } catch (e) {}
+    }
+
+    function playPunchlineAccent() {
+      try {
+        if (!actx || !soundOn || actx.state !== "running") return;
+        const now = actx.currentTime;
+        [392.0, 523.25].forEach((freq, idx) => {
+          const osc = actx.createOscillator();
+          const gain = actx.createGain();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(freq, now + idx * 0.07);
+          gain.gain.setValueAtTime(0.001, now + idx * 0.07);
+          gain.gain.exponentialRampToValueAtTime(0.16, now + idx * 0.07 + 0.03);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.07 + 0.45);
+          osc.connect(gain);
+          gain.connect(master);
+          osc.start(now + idx * 0.07);
+          osc.stop(now + idx * 0.07 + 0.48);
+        });
+      } catch (e) {}
+    }
+
+    function playAnnoyedGrunt() {
+      try {
+        if (!actx || !soundOn || actx.state !== "running") return;
+        const now = actx.currentTime;
+        const osc = actx.createOscillator();
+        const gain = actx.createGain();
+        osc.type = "sawtooth";
+        osc.frequency.setValueAtTime(185, now);
+        osc.frequency.linearRampToValueAtTime(235, now + 0.12);
+        osc.frequency.exponentialRampToValueAtTime(125, now + 0.42);
+        const filter = actx.createBiquadFilter();
+        filter.type = "lowpass";
+        filter.frequency.value = 900;
+        gain.gain.setValueAtTime(0.01, now);
+        gain.gain.linearRampToValueAtTime(0.22, now + 0.04);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+        osc.connect(filter);
+        filter.connect(gain);
+        gain.connect(master);
+        osc.start(now);
+        osc.stop(now + 0.46);
+      } catch (e) {}
+    }
+
+    function applyCamera(zoom, fx, fy, depth, shakeX = 0, shakeY = 0) {
+      const cx = W * 0.5;
+      const cy = H * 0.5;
+      const z = 1 + (zoom - 1) * depth;
+      const tx = cx - (fx + shakeX) * z * depth - cx * (1 - depth);
+      const ty = cy - (fy + shakeY) * z * depth - cy * (1 - depth);
+      ctx.setTransform(z, 0, 0, z, tx, ty);
+    }
+
+    function drawRoomBack() {
+      const wall = ctx.createLinearGradient(0, 0, 0, 560);
+      wall.addColorStop(0, "#233044");
+      wall.addColorStop(0.65, "#32445e");
+      wall.addColorStop(1, "#455a75");
+      ctx.fillStyle = wall;
+      ctx.fillRect(-500, -300, W + 1000, 900);
+
+      ctx.save();
+      ctx.translate(935, 110);
+      const winGlow = ctx.createLinearGradient(0, 0, 0, 230);
+      winGlow.addColorStop(0, "#ffe8a3");
+      winGlow.addColorStop(1, "#f59f00");
+      ctx.fillStyle = winGlow;
+      ctx.strokeStyle = "#18202c";
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.roundRect(0, 0, 210, 230, 10);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(105, 0);
+      ctx.lineTo(105, 230);
+      ctx.moveTo(0, 115);
+      ctx.lineTo(210, 115);
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.fillStyle = "#3d2817";
+      ctx.strokeStyle = "#140e08";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(110, 130, 310, 18, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      const books = [
+        { x: 130, w: 22, h: 64, c: "#c92a2a" },
+        { x: 156, w: 18, h: 56, c: "#1971c2" },
+        { x: 178, w: 24, h: 68, c: "#2f9e44" },
+        { x: 206, w: 20, h: 58, c: "#e67700" },
+        { x: 230, w: 26, h: 66, c: "#5f3dc4" }
+      ];
+      books.forEach((b) => {
+        ctx.fillStyle = b.c;
+        ctx.beginPath();
+        ctx.roundRect(b.x, 130 - b.h, b.w, b.h, 3);
+        ctx.fill();
+        ctx.stroke();
+      });
+
+      const floor = ctx.createLinearGradient(0, 540, 0, H + 200);
+      floor.addColorStop(0, "#242c38");
+      floor.addColorStop(1, "#12161f");
+      ctx.fillStyle = floor;
+      ctx.fillRect(-500, 540, W + 1000, 500);
+    }
+
+    function drawCouchAndMarv(t, marvState) {
+      ctx.save();
+      ctx.translate(455, 555);
+
+      ctx.fillStyle = "#6b3e2e";
+      ctx.strokeStyle = "#141820";
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.roundRect(-165, -135, 320, 110, 18);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.save();
+      ctx.translate(-15, -45);
+      ctx.rotate(marvState.recline);
+
+      ctx.fillStyle = "#364fc7";
+      ctx.beginPath();
+      ctx.roundRect(10, -24, 115, 26, 12);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = "#e03131";
+      ctx.beginPath();
+      ctx.ellipse(128, -10, 18, 11, -0.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      const hoodieGrad = ctx.createLinearGradient(-55, -95, 55, 10);
+      hoodieGrad.addColorStop(0, "#2b8a3e");
+      hoodieGrad.addColorStop(0.65, "#40c057");
+      hoodieGrad.addColorStop(1, "#ffe066");
+      ctx.fillStyle = hoodieGrad;
+      ctx.beginPath();
+      ctx.roundRect(-55, -95, 92, 85, 22);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.save();
+      ctx.translate(-14, -125);
+      ctx.rotate(marvState.headTilt);
+
+      const skinGrad = ctx.createLinearGradient(-28, -32, 32, 28);
+      skinGrad.addColorStop(0, "#d99b66");
+      skinGrad.addColorStop(0.6, "#f7c598");
+      skinGrad.addColorStop(1, "#ffe8bd");
+      ctx.fillStyle = skinGrad;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 28, 32, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = "#3b2518";
+      ctx.beginPath();
+      ctx.arc(0, -12, 30, Math.PI * 0.9, Math.PI * 2.15);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      [-9, 10].forEach((ex) => {
+        ctx.fillStyle = "#ffffff";
+        ctx.beginPath();
+        ctx.ellipse(ex, -4, 8, 7.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = "#181c24";
+        ctx.beginPath();
+        ctx.arc(ex + 1.5, -4, 3.3, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      if (marvState.annoyed) {
+        ctx.moveTo(-19, -15);
+        ctx.lineTo(-1, -9);
+        ctx.moveTo(20, -15);
+        ctx.lineTo(2, -9);
+      } else {
+        ctx.moveTo(-18, -14);
+        ctx.lineTo(-1, -10);
+        ctx.moveTo(19, -14);
+        ctx.lineTo(2, -10);
+      }
+      ctx.stroke();
+
+      ctx.lineWidth = 2.6;
+      if (marvState.annoyed) {
+        ctx.fillStyle = "#862e3c";
+        ctx.beginPath();
+        ctx.roundRect(-7, 10, 18, 10, 4);
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(-8, 15);
+        ctx.quadraticCurveTo(1, 10, 11, 15);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+
+      const bookBob = Math.sin(t * 7) * 4;
+      ctx.save();
+      ctx.translate(22, -62 + bookBob);
+      ctx.rotate(marvState.annoyed ? -0.45 : -0.22);
+
+      ctx.fillStyle = "#fff9db";
+      ctx.strokeStyle = "#141820";
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.roundRect(0, -28, 54, 42, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.strokeStyle = "#495057";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(8, -16); ctx.lineTo(44, -16);
+      ctx.moveTo(8, -8);  ctx.lineTo(38, -8);
+      ctx.moveTo(8, 0);   ctx.lineTo(42, 0);
+      ctx.stroke();
+
+      ctx.fillStyle = "#f7c598";
+      ctx.strokeStyle = "#141820";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(-4, -6, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.restore();
+      ctx.restore();
+
+      ctx.fillStyle = "#8c523c";
+      ctx.strokeStyle = "#141820";
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.roundRect(-175, -35, 340, 48, 12);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    function drawDeskAndAndrew(t, andrewState) {
+      ctx.save();
+      ctx.translate(930, 560);
+
+      const deskGrad = ctx.createLinearGradient(-170, -110, 180, -80);
+      deskGrad.addColorStop(0, "#7c4d2b");
+      deskGrad.addColorStop(0.6, "#9c663c");
+      deskGrad.addColorStop(1, "#e6a15c");
+      ctx.fillStyle = deskGrad;
+      ctx.strokeStyle = "#141820";
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.roundRect(-165, -110, 330, 24, 6);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = "#5c381e";
+      ctx.fillRect(-135, -86, 22, 125);
+      ctx.fillRect(115, -86, 22, 125);
+
+      ctx.strokeStyle = "#2b303a";
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.moveTo(110, -110);
+      ctx.lineTo(95, -175);
+      ctx.lineTo(52, -205);
+      ctx.stroke();
+
+      ctx.fillStyle = "#ffd43b";
+      ctx.strokeStyle = "#141820";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(35, -208);
+      ctx.lineTo(72, -208);
+      ctx.lineTo(64, -190);
+      ctx.lineTo(42, -190);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.save();
+      ctx.globalCompositeOperation = "screen";
+      const cone = ctx.createLinearGradient(52, -190, -25, -80);
+      cone.addColorStop(0, "rgba(255, 224, 102, 0.35)");
+      cone.addColorStop(1, "rgba(255, 224, 102, 0)");
+      ctx.fillStyle = cone;
+      ctx.beginPath();
+      ctx.moveTo(42, -190);
+      ctx.lineTo(64, -190);
+      ctx.lineTo(90, -86);
+      ctx.lineTo(-95, -86);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      ctx.fillStyle = "#f8f9fa";
+      ctx.strokeStyle = "#141820";
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.roundRect(-75, -132, 76, 22, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.save();
+      ctx.translate(-35, -110);
+      const workBob = Math.sin(t * 16) * 2.2;
+      ctx.translate(0, workBob);
+
+      const shirtGrad = ctx.createLinearGradient(-38, -95, 42, 0);
+      shirtGrad.addColorStop(0, "#1864ab");
+      shirtGrad.addColorStop(0.6, "#339af0");
+      shirtGrad.addColorStop(1, "#ffe066");
+      ctx.fillStyle = shirtGrad;
+      ctx.beginPath();
+      ctx.roundRect(-36, -95, 74, 92, 18);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.save();
+      ctx.translate(4, -125);
+      ctx.rotate(andrewState.headTilt);
+
+      const faceGrad = ctx.createLinearGradient(-26, -32, 30, 28);
+      faceGrad.addColorStop(0, "#d49462");
+      faceGrad.addColorStop(0.65, "#f6c294");
+      faceGrad.addColorStop(1, "#ffe8bd");
+      ctx.fillStyle = faceGrad;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 27, 31, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = "#2b1d14";
+      ctx.beginPath();
+      ctx.arc(0, -10, 29, Math.PI * 0.88, Math.PI * 2.15);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.ellipse(-6, -4, 7.5, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = "#181c24";
+      ctx.beginPath();
+      ctx.arc(-8 + andrewState.lookShift, -4, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(-14, 13);
+      ctx.quadraticCurveTo(-5, 17, 4, 13);
+      ctx.stroke();
+
+      ctx.restore();
+
+      const tapY = Math.sin(t * 22) * 5;
+      ctx.fillStyle = "#f6c294";
+      ctx.strokeStyle = "#141820";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(-18, -22 + tapY, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.restore();
+      ctx.restore();
+    }
+
+    function drawSpeechBubble(x, y, text, speakerColor, tailDir = "down") {
+      ctx.save();
+      ctx.font = "700 18px system-ui, -apple-system, sans-serif";
+      const lines = text.split("\n");
+      const maxW = Math.max(...lines.map((l) => ctx.measureText(l).width));
+      const bw = maxW + 34;
+      const bh = lines.length * 24 + 20;
+      const bx = clamp(x - bw * 0.5, 24, W - bw - 24);
+      const by = clamp(y - bh * 0.5, 24, H - bh - 36);
+
+      ctx.fillStyle = "rgba(0, 0, 0, 0.35)";
+      ctx.beginPath();
+      ctx.roundRect(bx + 4, by + 5, bw, bh, 14);
+      ctx.fill();
+
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = "#141820";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 14);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = speakerColor;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, 8, bh, [14, 0, 0, 14]);
+      ctx.fill();
+
+      const tipX = clamp(x, bx + 24, bx + bw - 24);
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      if (tailDir === "down") {
+        ctx.moveTo(tipX - 10, by + bh - 1);
+        ctx.lineTo(tipX + 2, by + bh + 15);
+        ctx.lineTo(tipX + 12, by + bh - 1);
+      } else {
+        ctx.moveTo(tipX - 10, by + 1);
+        ctx.lineTo(tipX + 2, by - 14);
+        ctx.lineTo(tipX + 12, by + 1);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = "#11161f";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      lines.forEach((line, idx) => {
+        ctx.fillText(line, bx + 20, by + 11 + idx * 24);
+      });
+
+      ctx.restore();
+    }
+
+    function drawDust(t) {
+      ctx.save();
+      dust.forEach((d) => {
+        const px = ((d.x + t * d.vx) % (W + 80)) - 40;
+        const py = H - (((H - d.y + t * Math.abs(d.vy)) % (H + 60)) - 30);
+        const alpha = 0.2 + 0.35 * Math.sin(t * 2 + d.p);
+        ctx.fillStyle = `rgba(255, 238, 173, ${alpha})`;
+        ctx.beginPath();
+        ctx.arc(px, py, d.r, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.restore();
+    }
+
+    function render(t) {
+      let zoom = 1.0;
+      let fx = W * 0.5;
+      let fy = H * 0.52;
+      let shakeX = 0;
+
+      let marvRecline = -0.14;
+      let marvHeadTilt = 0.04;
+      let marvAnnoyed = false;
+      let andrewHeadTilt = -0.06;
+      let andrewLookShift = -2;
+
+      let marvBubble = "";
+      let andrewBubble = "";
+
+      if (t < 5.5) {
+        const p = smooth(0, 5.5, t);
+        zoom = lerp(1.0, 1.12, p);
+        fx = lerp(640, 540, p);
+        fy = 370;
+        marvRecline = -0.16 + Math.sin(t * 5) * 0.03;
+        marvHeadTilt = 0.06 + Math.cos(t * 4) * 0.04;
+        if (t > 0.7 && t < 5.1) {
+          marvBubble = "Das ist falsch.\nDas muss anders geschrieben werden.\nDas geht so nicht.";
+        }
+        if (t - lastTapTime > 0.32 && t < 4.5) {
+          lastTapTime = t;
+          playKeyTap();
+        }
+      } else if (t < 14.5) {
+        const p = smooth(5.5, 7.2, t);
+        zoom = lerp(1.12, 1.24, p);
+        fx = lerp(540, 820, p);
+        fy = 340;
+        andrewHeadTilt = -0.02;
+        andrewLookShift = -4;
+        if (t >= 10.6 && !punchPlayed) {
+          punchPlayed = true;
+          playPunchlineAccent();
+        }
+        if (t > 6.3 && t < 14.1) {
+          andrewBubble = "Das kannst du auch korrigieren.\nSteck deine Energie lieber ins Umschreiben\nbzw. selbst Ausarbeiten, anstatt sie\nmit Meckern zu verschwenden.";
+        }
+      } else {
+        const p = smooth(14.5, 16.0, t);
+        zoom = lerp(1.24, 1.18, p);
+        fx = lerp(820, 530, p);
+        fy = lerp(340, 365, p);
+        marvAnnoyed = true;
+        marvRecline = -0.08 + Math.sin(t * 14) * 0.04;
+        marvHeadTilt = -0.06 + Math.cos(t * 16) * 0.08;
+        if (t >= 14.9 && !annoyedPlayed) {
+          annoyedPlayed = true;
+          playAnnoyedGrunt();
+        }
+        if (t > 14.8 && t < 15.6) {
+          shakeX = Math.sin(t * 65) * 7;
+        }
+        if (t > 15.0 && t < 19.6) {
+          marvBubble = "Okay, Andre!!";
+        }
+      }
+
+      if (t < 1.0) {
+        punchPlayed = false;
+        annoyedPlayed = false;
+        lastTapTime = 0;
+      }
+
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+
+      applyCamera(zoom, fx, fy, 0.45, shakeX * 0.4, 0);
+      drawRoomBack();
+
+      applyCamera(zoom, fx, fy, 1.0, shakeX, 0);
+      drawCouchAndMarv(t, { recline: marvRecline, headTilt: marvHeadTilt, annoyed: marvAnnoyed });
+      drawDeskAndAndrew(t, { headTilt: andrewHeadTilt, lookShift: andrewLookShift });
+      drawDust(t);
+
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      if (marvBubble) {
+        drawSpeechBubble(430, 130, marvBubble, marvAnnoyed ? "#e03131" : "#40c057", "down");
+      }
+      if (andrewBubble) {
+        drawSpeechBubble(885, 125, andrewBubble, "#339af0", "down");
+      }
+
+      const vig = ctx.createRadialGradient(W * 0.5, H * 0.5, W * 0.25, W * 0.5, H * 0.5, W * 0.62);
+      vig.addColorStop(0, "rgba(0,0,0,0)");
+      vig.addColorStop(1, "rgba(4,6,11,0.58)");
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, W, H);
+
+      if (grainPattern) {
+        ctx.fillStyle = grainPattern;
+        ctx.fillRect(0, 0, W, H);
+      }
+
+      scrubber.value = t.toFixed(2);
+      tcLabel.textContent = `${t.toFixed(1)} / ${DURATION.toFixed(1)} s`;
+    }
+
+    let playing = false;
+    let cur = 0;
+    let lastTs = null;
+
+    function loop(ts) {
+      if (!playing) {
+        lastTs = null;
+        return;
+      }
+      if (lastTs !== null) {
+        cur += clamp((ts - lastTs) / 1000, 0.001, 0.05);
+        if (cur >= DURATION) {
+          cur = DURATION;
+          playing = false;
+          playBtn.textContent = "▶ Nochmal ansehen";
+        }
+        render(cur);
+      }
+      lastTs = ts;
+      if (playing) requestAnimationFrame(loop);
+    }
+
+    playBtn.addEventListener("click", async () => {
+      initAudio();
+      if (actx && actx.state === "suspended") {
+        try { await actx.resume(); } catch (e) {}
+      }
+      if (playing) {
+        playing = false;
+        playBtn.textContent = "▶ Weiter";
+      } else {
+        if (cur >= DURATION) cur = 0;
+        playing = true;
+        playBtn.textContent = "⏸ Pause";
+        lastTs = performance.now();
+        requestAnimationFrame(loop);
+      }
+    });
+
+    resetBtn.addEventListener("click", () => {
+      playing = false;
+      cur = 0;
+      punchPlayed = false;
+      annoyedPlayed = false;
+      lastTapTime = 0;
+      playBtn.textContent = "▶ Comic abspielen";
+      render(0);
+    });
+
+    soundBtn.addEventListener("click", () => {
+      initAudio();
+      soundOn = !soundOn;
+      if (master && actx) {
+        master.gain.setTargetAtTime(soundOn ? 0.18 : 0, actx.currentTime, 0.05);
+      }
+      soundBtn.textContent = soundOn ? "♪ Sound: AN" : "♪ Sound: AUS";
+    });
+
+    scrubber.addEventListener("input", (e) => {
+      playing = false;
+      playBtn.textContent = "▶ Weiter";
+      cur = parseFloat(e.target.value) || 0;
+      render(cur);
+    });
+
+    render(0);
+  </script>
+</body>
+</html>

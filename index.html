@@ -820,6 +820,13 @@
     });
 
     render(0);
+
+    // Der "Jetzt abspielen"-Link startet die Animation direkt beim Öffnen.
+    if (new URLSearchParams(window.location.search).get("play") === "1") {
+      window.addEventListener("load", () => {
+        setTimeout(() => playBtn.click(), 120);
+      }, { once: true });
+    }
   </script>
 </body>
 </html>
